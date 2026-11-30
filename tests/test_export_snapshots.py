@@ -185,3 +185,27 @@ def test_a_corrupted_bundle_fails_the_import(project_home, tmp_path) -> None:
     with pytest.raises((DiskError, tarfile.ReadError)):
         export.import_bundle(bundle, name="broken")
     assert not registry.exists("broken")
+
+
+def test_notes_survive_an_export_import_round_trip(project_home, tmp_path) -> None:
+    """The Notes tab writes meta.notes; a backup must carry it, and the
+    import must not overwrite it with the provenance line."""
+    from vmhub import registry
+
+    _make_vm(project_home, "noted")
+    meta = registry.load_meta("noted")
+    meta.notes = "127.0.0.1:8090  the website\nssh -p 2225 debian@127.0.0.1"
+    registry.save_meta(meta)
+
+    bundle = export.export_vm("noted", dest_dir=tmp_path / "out")
+    export.import_bundle(bundle, name="noted-back")
+    assert registry.load_meta("noted-back").notes == meta.notes
+
+
+def test_import_provenance_only_fills_empty_notes(project_home, tmp_path) -> None:
+    from vmhub import registry
+
+    _make_vm(project_home, "plainnotes")
+    bundle = export.export_vm("plainnotes", dest_dir=tmp_path / "out")
+    export.import_bundle(bundle, name="plainnotes-back")
+    assert registry.load_meta("plainnotes-back").notes.startswith("imported from")

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Callable
 
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Gio, GLib, GObject, Gtk  # noqa: E402
 
 from .. import blueprints, disk, export, iso as isomod, lifecycle, paths, podman, ports, rdp, registry, settings, spec  # noqa: E402
 from ..errors import PortConflict, VmhubError  # noqa: E402
@@ -74,6 +75,7 @@ class VmPane(Gtk.Box):
         self.notebook.set_vexpand(True)
         self.append(self.notebook)
         self._build_console_tab()
+        self._build_notes_tab()
         self._build_hardware_tab()
         self._build_ports_tab()
         self._build_details_tab()
@@ -322,6 +324,205 @@ class VmPane(Gtk.Box):
             box.append(self._build_iso_row(slot))
 
         self._add_tab("Console", widgets.scroll(box))
+
+    NOTES_SAVE_DELAY_MS = 800
+
+    def _build_notes_tab(self) -> None:
+        """Freeform notes per VM: URLs, commands, logbook entries.
+
+        Stored in the VM's meta.json notes field, so they travel with
+        exports and need no new file format. Saves are debounced: no Save
+        button to forget, and nothing lost when switching VMs mid-sentence.
+        """
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(10)
+        box.set_margin_bottom(10)
+        box.set_margin_start(14)
+        box.set_margin_end(14)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.notes_stamp_button = Gtk.Button(label="Timestamp")
+        self.notes_stamp_button.set_tooltip_text("Insert the current date and time at the cursor")
+        self.notes_stamp_button.connect("clicked", self._on_notes_stamp)
+        self.notes_ports_button = Gtk.Button(label="Ports")
+        self.notes_ports_button.set_tooltip_text(
+            "Insert the custom ports as host:port addresses you can paste into a browser"
+        )
+        self.notes_ports_button.connect("clicked", self._on_notes_ports)
+        self.notes_facts_button = Gtk.Button(label="VM facts")
+        self.notes_facts_button.set_tooltip_text("Insert the VM's console, SSH and RDP details")
+        self.notes_facts_button.connect("clicked", self._on_notes_facts)
+        self.notes_copy_button = Gtk.Button(label="Copy all")
+        self.notes_copy_button.connect("clicked", self._on_notes_copy)
+        # Clear is a two-click button, like Reset: notes can hold a lot of
+        # accumulated context, so a single stray click must not wipe them.
+        self.notes_clear_button = Gtk.Button(label="Clear")
+        self.notes_clear_button.connect("clicked", self._on_notes_clear)
+        self._notes_clear_armed = False
+        self._notes_clear_timer = 0
+        for button in (
+            self.notes_stamp_button, self.notes_ports_button,
+            self.notes_facts_button, self.notes_copy_button,
+            self.notes_clear_button,
+        ):
+            bar.append(button)
+        self.notes_status = Gtk.Label(label="")
+        self.notes_status.add_css_class("dim")
+        self.notes_status.set_halign(Gtk.Align.END)
+        self.notes_status.set_hexpand(True)
+        bar.append(self.notes_status)
+        box.append(bar)
+
+        self.notes_view = Gtk.TextView()
+        self.notes_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.notes_view.set_accepts_tab(False)
+        self.notes_buffer = self.notes_view.get_buffer()
+        self.notes_buffer.connect("changed", self._on_notes_changed)
+        scrolled = widgets.scroll(self.notes_view)
+        scrolled.set_vexpand(True)
+        box.append(scrolled)
+
+        self._notes_loading = False
+        self._notes_save_tag = 0
+        self._notes_loaded = False
+        self._notes_load()
+        self._add_tab("Notes", box)
+
+    def _notes_load(self) -> None:
+        try:
+            text = registry.load_meta(self.vm).notes
+        except VmhubError:
+            text = ""
+        self._notes_loading = True
+        self.notes_buffer.set_text(text)
+        self._notes_loading = False
+        self._notes_loaded = True
+        self.notes_status.set_text("")
+
+    def _on_notes_changed(self, _buffer) -> None:
+        if self._notes_loading:
+            return
+        self.notes_status.set_text("Unsaved changes")
+        if self._notes_save_tag:
+            GLib.source_remove(self._notes_save_tag)
+        self._notes_save_tag = GLib.timeout_add(
+            self.NOTES_SAVE_DELAY_MS, self._notes_save
+        )
+
+    def _notes_save(self) -> bool:
+        self._notes_save_tag = 0
+        start, end = self.notes_buffer.get_bounds()
+        text = self.notes_buffer.get_text(start, end, True)
+        try:
+            meta = registry.load_meta(self.vm)
+            meta.notes = text
+            registry.save_meta(meta)
+        except VmhubError as exc:
+            self.notes_status.set_text(f"Save failed: {exc}")
+            return False
+        self.notes_status.set_text("Saved")
+        return False
+
+    def _notes_flush(self) -> None:
+        """Save any pending edit now (before the pane goes away)."""
+        if self._notes_save_tag:
+            GLib.source_remove(self._notes_save_tag)
+            self._notes_save()
+
+    def _notes_insert(self, text: str) -> None:
+        buf = self.notes_buffer
+        cursor = buf.get_iter_at_mark(buf.get_insert())
+        # Start the insertion on its own line when mid-text.
+        if cursor.get_offset() > 0:
+            back = cursor.copy()
+            back.backward_char()
+            if back.get_char() != "\n":
+                buf.insert(cursor, "\n")
+                cursor = buf.get_iter_at_mark(buf.get_insert())
+        buf.insert(cursor, text)
+        self.notes_view.grab_focus()
+
+    def _on_notes_stamp(self, _button) -> None:
+        self._notes_insert(time.strftime("%Y-%m-%d %H:%M") + " ")
+
+    def _on_notes_ports(self, _button) -> None:
+        """Custom ports only, as host:port, ready to paste into a browser.
+
+        The console/SSH/RDP ports have a role and are left out; a trailing
+        double space leaves room for a comment on each line.
+        """
+        try:
+            vm_spec = registry.load_spec(self.vm)
+        except VmhubError as exc:
+            self.notes_status.set_text(f"Could not read ports: {exc}")
+            return
+        net = vm_spec.network
+        custom = [p for p in net.ports if not p.role and p.host]
+        if not custom:
+            self.notes_status.set_text("No custom ports to insert")
+            return
+        lines = []
+        for p in sorted(custom, key=lambda p: p.host):
+            bind = p.bind or net.bind or "127.0.0.1"
+            host = "127.0.0.1" if spec.is_exposed(bind) else bind
+            lines.append(f"{host}:{p.host}  ")
+        self._notes_insert("\n".join(lines) + "\n")
+
+    def _on_notes_facts(self, _button) -> None:
+        status = self.status
+        lines = [f"{self.vm}:"]
+        console = status.console_url if status else ""
+        if console:
+            lines.append(f"  console: {console}")
+        try:
+            ssh = lifecycle.ssh_target(self.vm)
+        except VmhubError:
+            ssh = ""
+        if ssh:
+            lines.append(f"  ssh {ssh}")
+        try:
+            vm_spec = registry.load_spec(self.vm)
+            rdp_port = vm_spec.network.host_for("rdp")
+        except VmhubError:
+            rdp_port = 0
+        if rdp_port:
+            lines.append(f"  rdp: 127.0.0.1:{rdp_port}")
+        self._notes_insert("\n".join(lines) + "\n")
+
+    def _on_notes_copy(self, _button) -> None:
+        start, end = self.notes_buffer.get_bounds()
+        text = self.notes_buffer.get_text(start, end, True)
+        value = GObject.Value(str, text)
+        self.get_clipboard().set(value)
+        self.notes_status.set_text("Copied to clipboard")
+
+    def _on_notes_clear(self, _button) -> None:
+        if not self._notes_clear_armed:
+            self._notes_clear_armed = True
+            self.notes_clear_button.set_label("Click again to clear")
+            self.notes_clear_button.add_css_class("destructive-action")
+            if self._notes_clear_timer:
+                GLib.source_remove(self._notes_clear_timer)
+            self._notes_clear_timer = GLib.timeout_add_seconds(3, self._notes_clear_timeout)
+            return
+        self._notes_disarm_clear()
+        self._notes_loading = True
+        self.notes_buffer.set_text("")
+        self._notes_loading = False
+        self._notes_save()
+
+    def _notes_clear_timeout(self) -> bool:
+        self._notes_clear_timer = 0
+        self._notes_disarm_clear()
+        return False
+
+    def _notes_disarm_clear(self) -> None:
+        self._notes_clear_armed = False
+        if self._notes_clear_timer:
+            GLib.source_remove(self._notes_clear_timer)
+            self._notes_clear_timer = 0
+        self.notes_clear_button.set_label("Clear")
+        self.notes_clear_button.remove_css_class("destructive-action")
 
     def _build_iso_row(self, slot: str) -> Gtk.Widget:
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -2497,6 +2698,7 @@ class VmPane(Gtk.Box):
 
     def close(self) -> None:
         self._on_deselected()
+        self._notes_flush()
         self._stop_follow()
 
 

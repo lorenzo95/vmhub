@@ -67,7 +67,7 @@ exercised: list[str] = []
 # here would start and stop the user's real machines, which is how this sweep
 # was silently mutating state it had no business touching. Their logic is
 # covered by the backend selftest against throwaway VMs.
-DESTRUCTIVE = {"_on_start_all", "_on_stop_all", "_on_restore", "_on_prune", "_on_reset"}
+DESTRUCTIVE = {"_on_start_all", "_on_stop_all", "_on_restore", "_on_prune", "_on_reset", "_on_notes_clear"}
 
 # Handlers that wreck the window itself rather than a VM. Swept in name order,
 # _on_close stops every pane's log timer and latches window._closing, which
@@ -1073,6 +1073,56 @@ def _probe(app) -> None:
         print(f"  \033[31mFAIL\033[0m  reset button: {exc}")
     finally:
         reset_pane.close()
+
+    # ---- Notes: freeform per-VM text, autosaved, with insert helpers ----
+    notes_pane = VmPane(window, VM)
+    try:
+        titles = [
+            notes_pane.notebook.get_tab_label(notes_pane.notebook.get_nth_page(i)).get_text()
+            for i in range(notes_pane.notebook.get_n_pages())
+        ]
+        position_ok = titles[:2] == ["Console", "Notes"]
+        notes_pane.notes_buffer.set_text("remember the thing")
+        settle_dialog()
+        pump_until(lambda: registry.load_meta(VM).notes == "remember the thing")
+        saved_ok = registry.load_meta(VM).notes == "remember the thing"
+        # The Ports insert lists only custom ports, as host:port.
+        spec_obj = registry.load_spec(VM)
+        spec_obj.network.ports.append(spec.Port(guest=8080, host=18099, role="", name="website"))
+        registry.save_spec(spec_obj)
+        notes_pane._on_notes_ports(None)
+        start, end = notes_pane.notes_buffer.get_bounds()
+        text = notes_pane.notes_buffer.get_text(start, end, True)
+        ports_ok = "127.0.0.1:18099" in text and ":8006" not in text
+        # Clear arms on the first click and wipes on the second.
+        notes_pane._on_notes_clear(None)
+        armed_ok = notes_pane._notes_clear_armed and bool(text)
+        notes_pane._on_notes_clear(None)
+        start, end = notes_pane.notes_buffer.get_bounds()
+        cleared_ok = (
+            notes_pane.notes_buffer.get_text(start, end, True) == ""
+            and registry.load_meta(VM).notes == ""
+        )
+        problems = []
+        if not position_ok:
+            problems.append(f"Notes is not right after Console: {titles}")
+        if not saved_ok:
+            problems.append("the note was not autosaved to meta.json")
+        if not ports_ok:
+            problems.append(f"the ports insert is wrong: {text!r}")
+        if not armed_ok:
+            problems.append("the first Clear click did not arm")
+        if not cleared_ok:
+            problems.append("the second Clear click did not wipe and save")
+        if problems:
+            raise AssertionError("; ".join(problems))
+        exercised.append("Notes autosave, custom-port insert, and two-click clear")
+        print("  \033[32mPASS\033[0m  Notes autosave, custom-port insert, and two-click clear")
+    except AssertionError as exc:
+        failures.append(("notes tab", str(exc)))
+        print(f"  \033[31mFAIL\033[0m  notes tab: {exc}")
+    finally:
+        notes_pane.close()
 
     # ---- Ports and Details are separate tabs; Clone lives with Snapshots ----
     # Measured by walking the real widget tree, because tab names alone would

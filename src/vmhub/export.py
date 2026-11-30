@@ -586,7 +586,10 @@ def import_bundle(
             target_name,
             blueprint=imported_spec.blueprint,
             is_template=bool(manifest.get("was_template")),
-            notes=f"imported from {Path(archive).name}",
+            # The exported VM's own notes win; the provenance line only
+            # fills an empty field.
+            notes=(manifest.get("meta") or {}).get("notes")
+            or f"imported from {Path(archive).name}",
             **({"uuid": old_meta.get("uuid", spec.new_uuid()),
                 "mac": old_meta.get("mac", spec.new_mac())} if keep_identity else {}),
         )
