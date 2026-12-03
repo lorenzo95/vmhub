@@ -324,7 +324,24 @@ def start(vm: str) -> None:
 def stop(vm: str, *, timeout: int = STOP_TIMEOUT) -> None:
     if not exists(vm):
         raise NotFound(f"no container for VM: {vm}")
-    run(["stop", "--time", str(timeout), container_name(vm)], timeout=timeout + 60)
+    proc = run(
+        ["stop", "--time", str(timeout), container_name(vm)],
+        timeout=timeout + 60,
+        check=False,
+    )
+    if proc.returncode != 0:
+        # Netavark's teardown of an --internal network can fail *after*
+        # the container has already stopped ("remove aardvark entries:
+        # IO error ... os error 2"), and podman then exits 125 even
+        # though the stop itself worked. Judge by the outcome: a
+        # container that is no longer running was stopped, whatever
+        # the network cleanup said about it.
+        if not is_running(vm):
+            return
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise PodmanError(
+            f"podman stop --time {timeout} failed ({proc.returncode}): {detail}"
+        )
 
 
 def kill(vm: str) -> None:
@@ -338,7 +355,14 @@ def rm(vm: str, *, force: bool = True) -> None:
     if force:
         args.append("-f")
     args.append(container_name(vm))
-    run(args, timeout=180)
+    proc = run(args, timeout=180, check=False)
+    if proc.returncode != 0:
+        # Same netavark teardown noise as stop(): a container that is
+        # gone was removed, whatever the network cleanup said.
+        if not exists(vm):
+            return
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise PodmanError(f"podman {' '.join(args)} failed ({proc.returncode}): {detail}")
 
 
 def pause(vm: str) -> None:

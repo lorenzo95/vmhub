@@ -2036,6 +2036,13 @@ def _probe(app) -> None:
         while strip.task_list.get_row_at_index(rows) is not None:
             rows += 1
         popover_rows = rows == 2
+        # A tick must update rows in place: rebuilding them reset the
+        # scroll position and restarted every spinner once a second.
+        row_before = strip.task_list.get_row_at_index(0)
+        strip._tick()
+        stable_rows = strip.task_list.get_row_at_index(0) is row_before
+        strip._copy_task(task_b)
+        copy_ok = strip._task_refs[task_b.id]["clock"].get_text() == "Copied"
         strip.clear_finished()
         cleared = not [t for t in strip.tasks if t.state != "running"]
         strip.popover.popdown()
@@ -2057,6 +2064,10 @@ def _probe(app) -> None:
         problems.append("the strip did not return to idle after both tasks")
     if not popover_rows:
         problems.append(f"the popover showed {rows} rows for 2 tasks")
+    if not stable_rows:
+        problems.append("a tick rebuilt the rows instead of updating in place")
+    if not copy_ok:
+        problems.append("clicking a task did not report the copy")
     if not cleared:
         problems.append("Clear finished left finished tasks behind")
     if problems:

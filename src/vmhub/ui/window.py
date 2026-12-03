@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 from .. import export, lifecycle, ports, registry  # noqa: E402
 from ..errors import AlreadyExists  # noqa: E402
@@ -175,6 +175,10 @@ class StatusStrip(Gtk.Box):
         scroll.set_max_content_height(320)
         scroll.set_propagate_natural_height(True)
         scroll.set_child(self.task_list)
+        self.task_scroll = scroll
+        self._task_refs: dict = {}
+        self._row_ids: list = []
+        self._rows_built = False
         self.clear_button = Gtk.Button(label="Clear finished")
         self.clear_button.connect("clicked", lambda _b: self.clear_finished())
         box.append(scroll)
@@ -219,44 +223,49 @@ class StatusStrip(Gtk.Box):
             self._rebuild_task_rows()
 
     def _rebuild_task_rows(self) -> None:
-        while True:
-            row = self.task_list.get_row_at_index(0)
-            if row is None:
-                break
-            self.task_list.remove(row)
         running = [t for t in self.tasks if t.state == "running"]
         finished = [t for t in self.tasks if t.state != "running"]
         finished.reverse()  # newest first
+        desired = running + finished
+        ids = [t.id for t in desired]
         now = time.monotonic()
-        for task in running + finished:
-            self.task_list.append(self._task_row(task, now))
-        if not self.tasks:
-            empty = Gtk.Label(label="No tasks yet")
-            empty.add_css_class("dim")
-            empty.set_margin_top(6)
-            empty.set_margin_bottom(6)
-            self.task_list.append(empty)
+        if ids != self._row_ids or not self._rows_built:
+            # The set or order of tasks changed: rebuild the rows, but
+            # restore the scroll position so a completion does not yank
+            # the list back to the top.
+            adj = self.task_scroll.get_vadjustment()
+            value = adj.get_value()
+            while True:
+                row = self.task_list.get_row_at_index(0)
+                if row is None:
+                    break
+                self.task_list.remove(row)
+            self._task_refs = {}
+            for task in desired:
+                refs = self._task_row(task, now)
+                self._task_refs[task.id] = refs
+                self.task_list.append(refs["row"])
+            if not desired:
+                empty = Gtk.Label(label="No tasks yet")
+                empty.add_css_class("dim")
+                empty.set_margin_top(6)
+                empty.set_margin_bottom(6)
+                self.task_list.append(empty)
+            self._row_ids = ids
+            self._rows_built = True
+            GLib.idle_add(lambda: (adj.set_value(value), False)[1])
+        else:
+            # Same tasks: update the text in place. Rebuilding every tick
+            # reset the scroll and restarted every spinner.
+            for task in desired:
+                self._update_task_row(task, self._task_refs[task.id], now)
         self.clear_button.set_visible(bool(finished))
 
-    def _task_row(self, task: TaskRecord, now: float) -> Gtk.Box:
+    def _task_row(self, task: TaskRecord, now: float) -> dict:
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         for side in ("top", "bottom", "start", "end"):
             getattr(row, f"set_margin_{side}")(4)
-        if task.state == "running":
-            mark = Gtk.Spinner()
-            mark.start()
-            detail = task.message
-            when = _format_elapsed(now - task.started)
-        else:
-            mark = Gtk.Label(label="✓" if task.state == "done" else "✗")
-            if task.state == "failed":
-                mark.add_css_class("errrow")
-            detail = (
-                task.error if task.state == "failed" and task.error
-                else "finished" if task.state == "done"
-                else "failed"
-            )
-            when = _format_elapsed(task.finished - task.started)
+        mark_box = Gtk.Box()
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
         text.set_hexpand(True)
         title = Gtk.Label(label=task.label)
@@ -264,7 +273,7 @@ class StatusStrip(Gtk.Box):
         title.set_wrap(True)
         title.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         title.set_max_width_chars(48)
-        line = Gtk.Label(label=detail)
+        line = Gtk.Label()
         line.set_xalign(0.0)
         line.set_wrap(True)
         line.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
@@ -272,12 +281,56 @@ class StatusStrip(Gtk.Box):
         line.add_css_class("dim")
         text.append(title)
         text.append(line)
-        clock = Gtk.Label(label=when)
+        clock = Gtk.Label()
         clock.add_css_class("dim")
-        row.append(mark)
+        row.append(mark_box)
         row.append(text)
         row.append(clock)
-        return row
+        refs = {"row": row, "mark_box": mark_box, "line": line, "clock": clock, "state": ""}
+        self._update_task_row(task, refs, now)
+        click = Gtk.GestureClick()
+        click.connect("released", lambda *_a, t=task: self._copy_task(t))
+        row.add_controller(click)
+        row.set_tooltip_text("Click to copy this task's text")
+        return refs
+
+    def _update_task_row(self, task: TaskRecord, refs: dict, now: float) -> None:
+        if refs["state"] != task.state:
+            box = refs["mark_box"]
+            while True:
+                child = box.get_first_child()
+                if child is None:
+                    break
+                box.remove(child)
+            if task.state == "running":
+                mark = Gtk.Spinner()
+                mark.start()
+            else:
+                mark = Gtk.Label(label="✓" if task.state == "done" else "✗")
+                if task.state == "failed":
+                    mark.add_css_class("errrow")
+            box.append(mark)
+            refs["state"] = task.state
+        refs["line"].set_text(self._task_detail(task))
+        elapsed = (now - task.started) if task.state == "running" else (task.finished - task.started)
+        refs["clock"].set_text(_format_elapsed(elapsed))
+
+    @staticmethod
+    def _task_detail(task: TaskRecord) -> str:
+        if task.state == "failed" and task.error:
+            return task.error
+        if task.state == "running":
+            return task.message
+        return "finished" if task.state == "done" else "failed"
+
+    def _copy_task(self, task: TaskRecord) -> None:
+        detail = task.error if task.state == "failed" and task.error else task.message
+        value = GObject.Value(str, f"{task.label}\n{detail}")
+        self.get_clipboard().set(value)
+        refs = self._task_refs.get(task.id)
+        if refs is not None:
+            # The next tick restores the clock text.
+            refs["clock"].set_text("Copied")
 
     def set_idle(self, text: str) -> None:
         if self._active == 0:

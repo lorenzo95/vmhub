@@ -152,3 +152,74 @@ def test_spec_hash_is_stable_across_runs() -> None:
     h1 = podman.spec_hash(vm_spec, "u", "m", None)
     h2 = podman.spec_hash(vm_spec, "u", "m", None)
     assert h1 == h2
+
+
+def test_stop_tolerates_netavark_teardown_noise_once_the_container_stopped(
+    monkeypatch,
+) -> None:
+    """podman exits 125 on aardvark cleanup of an --internal network even
+    though the stop worked. Judge by the container's state, not the exit
+    code -- the user's VM stopped fine and only got an error dialog."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(podman, "exists", lambda vm: True)
+    monkeypatch.setattr(podman, "is_running", lambda vm: False)
+    monkeypatch.setattr(
+        podman,
+        "run",
+        lambda args, **kw: SimpleNamespace(
+            returncode=125,
+            stdout="",
+            stderr=(
+                "Error: removing container abc: network: netavark: "
+                "remove aardvark entries: IO error: No such file or directory (os error 2)"
+            ),
+        ),
+    )
+    podman.stop("web-01")  # must not raise
+
+
+def test_stop_still_reports_failure_when_the_container_keeps_running(
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    from vmhub.errors import PodmanError
+
+    monkeypatch.setattr(podman, "exists", lambda vm: True)
+    monkeypatch.setattr(podman, "is_running", lambda vm: True)
+    monkeypatch.setattr(
+        podman, "run",
+        lambda args, **kw: SimpleNamespace(returncode=125, stdout="", stderr="boom"),
+    )
+    with pytest.raises(PodmanError, match="125"):
+        podman.stop("web-01")
+
+
+def test_rm_tolerates_teardown_noise_once_the_container_is_gone(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(podman, "exists", lambda vm: False)
+    monkeypatch.setattr(
+        podman, "run",
+        lambda args, **kw: SimpleNamespace(returncode=125, stdout="", stderr="netavark noise"),
+    )
+    podman.rm("web-01")  # must not raise
+
+
+def test_rm_still_reports_failure_when_the_container_survives(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    from vmhub.errors import PodmanError
+
+    monkeypatch.setattr(podman, "exists", lambda vm: True)
+    monkeypatch.setattr(
+        podman, "run",
+        lambda args, **kw: SimpleNamespace(returncode=125, stdout="", stderr="boom"),
+    )
+    with pytest.raises(PodmanError, match="125"):
+        podman.rm("web-01")

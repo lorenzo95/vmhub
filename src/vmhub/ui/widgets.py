@@ -8,7 +8,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
 from .. import blueprints, lifecycle, paths, registry, spec  # noqa: E402
 from ..errors import VmhubError  # noqa: E402
@@ -375,23 +375,18 @@ def report_error(
     should not have to know it. The command stays in the error itself,
     for the CLI, which has no buttons.
     """
-    if fix is None:
-        dialog = Gtk.AlertDialog(
-            message="Operation failed",
-            detail=workers.describe(exc),
-            buttons=["Close"],
-            default_button=0,
-            cancel_button=0,
-        )
-        dialog.show(parent)
-        return
-
+    detail = workers.describe(exc)
+    log = workers.failure_log_path()
+    if log.exists():
+        detail += f"\n\nLogged to {log}"
+    buttons = ([fix_label] if fix is not None else []) + ["Copy", "Close"]
+    close_index = len(buttons) - 1
     dialog = Gtk.AlertDialog(
         message="Operation failed",
-        detail=workers.describe(exc),
-        buttons=[fix_label, "Close"],
-        default_button=0,
-        cancel_button=1,
+        detail=detail,
+        buttons=buttons,
+        default_button=0 if fix is not None else close_index,
+        cancel_button=close_index,
     )
 
     def on_choice(source, result):
@@ -399,8 +394,13 @@ def report_error(
             chosen = source.choose_finish(result)
         except Exception:
             return
-        if chosen == 0:
+        if fix is not None and chosen == 0:
             fix()
+        elif chosen == close_index - 1:
+            # The dialog text cannot be selected; Copy is the way out
+            # with the message intact.
+            value = GObject.Value(str, workers.describe(exc))
+            parent.get_clipboard().set(value)
 
     dialog.choose(parent, None, on_choice)
 
@@ -417,6 +417,7 @@ def run_task(
     task_id = status.begin(label or "Task") if status is not None else None
 
     def handle_error(exc: BaseException) -> bool:
+        workers.log_failure(label, exc)
         # Finish the task here, before any custom handler runs. Handlers
         # used to pop the strip themselves, and the ones that forgot (the
         # import dialog) left the spinner turning forever.
