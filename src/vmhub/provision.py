@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import blueprints, cloudinit, images, iso as isomod, lifecycle, registry, seed
+from .errors import VmhubError
 
 Progress = Callable[[str], None]
 
@@ -65,11 +66,18 @@ def provision(
         progress=say,
     )
     if user is not None:
-        # The blueprint's ssh_user is only the default; a seed that creates
-        # a different account must win, or exec/ssh log in as the wrong one.
-        created = registry.load_spec(name)
-        created.ssh_user = user
-        registry.save_spec(created)
+        # Record the account only when it is a deliberate choice: the
+        # blueprint's own default must stay unpinned, so a later RDP
+        # account change moves shell access with it (spec_user_hint).
+        # A non-default account (--user alice) is explicit and wins.
+        try:
+            default_user = blueprints.load(blueprint).ssh_user
+        except VmhubError:
+            default_user = ""
+        if user != default_user:
+            created = registry.load_spec(name)
+            created.ssh_user = user
+            registry.save_spec(created)
 
     record = images.install(name, source, progress=say, key=image, digest=digest)
     iso_path = seed.build(name, user_data=user_data, progress=say)

@@ -513,12 +513,22 @@ def ssh_target(vm: str) -> str:
 
 
 def spec_user_hint(vm: str) -> str:
+    """The account shell access should use: an explicit ssh_user, then the
+    RDP account, then the blueprint's default.
+
+    The account you sign in with over RDP is usually the account you SSH
+    into as well, so setting it moves the shell command with it. An
+    explicit ssh_user still wins: a VM can deliberately have two doors
+    with different accounts.
+    """
     try:
         vm_spec = registry.load_spec(vm)
     except Exception:
         return "user"
     if vm_spec.ssh_user:
         return vm_spec.ssh_user
+    if vm_spec.media.rdp_user:
+        return vm_spec.media.rdp_user
     try:
         blueprint = blueprints.load(vm_spec.blueprint)
     except Exception:

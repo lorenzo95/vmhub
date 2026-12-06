@@ -432,3 +432,66 @@ def test_provision_fetch_failure_leaves_no_half_made_vm(
     with pytest.raises(ImageError, match="download failed"):
         provision.provision("never-made", user_data="#cloud-config\n", image="debian13")
     assert not registry.exists("never-made")
+
+
+def test_shell_access_follows_the_rdp_account(
+    make_vm, minimal_spec_data: dict
+) -> None:
+    """The account you RDP into is usually the account you SSH into:
+    setting it must move the shell command, not just the RDP one."""
+    from vmhub import lifecycle
+
+    vm = "web-01"
+    data = dict(minimal_spec_data)
+    data["media"] = {"rdp_user": "gero"}
+    data["network"] = dict(
+        minimal_spec_data["network"],
+        ports=[{"guest": 22, "host": 2222, "role": "ssh"}],
+    )
+    make_vm(vm, meta={"uuid": "u", "mac": "m"}, spec_data=data)
+    assert lifecycle.spec_user_hint(vm) == "gero"
+    assert lifecycle.ssh_target(vm).startswith("gero@")
+
+
+def test_an_explicit_ssh_user_still_wins_over_the_rdp_account(
+    make_vm, minimal_spec_data: dict
+) -> None:
+    from vmhub import lifecycle
+
+    vm = "web-01"
+    data = dict(minimal_spec_data, ssh_user="deploy")
+    data["media"] = {"rdp_user": "gero"}
+    make_vm(vm, meta={"uuid": "u", "mac": "m"}, spec_data=data)
+    assert lifecycle.spec_user_hint(vm) == "deploy"
+
+
+def test_a_default_provision_does_not_pin_the_account(
+    make_vm, minimal_spec_data: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Provisioning with the blueprint's own account must leave ssh_user
+    unset, so a later RDP account change moves shell access with it."""
+    from vmhub import blueprints, lifecycle, provision
+
+    blueprints.save(
+        blueprints.Blueprint(name="debian13-cloud", ssh_user="debian", image="debian13")
+    )
+    vm = "web-01"
+    make_vm(vm, meta={"uuid": "u", "mac": "m"}, spec_data=minimal_spec_data)
+    monkeypatch.setattr(
+        provision.images, "fetch", lambda *a, **kw: (Path("/tmp/i.qcow2"), "d")
+    )
+    monkeypatch.setattr(provision.images, "install", lambda *a, **kw: {})
+    monkeypatch.setattr(provision.lifecycle, "create", lambda *a, **kw: None)
+    monkeypatch.setattr(provision.lifecycle, "attach_iso", lambda *a, **kw: None)
+    monkeypatch.setattr(provision.lifecycle, "start", lambda *a, **kw: None)
+    monkeypatch.setattr(provision.cloudinit, "wait", lambda *a, **kw: True)
+    monkeypatch.setattr(provision.seed, "build", lambda *a, **kw: Path("/tmp/seed.iso"))
+    monkeypatch.setattr(provision.lifecycle, "console_url", lambda name: "")
+
+    provision.provision(vm, user_data="#cloud-config\n", user="debian")
+    assert registry.load_spec(vm).ssh_user == ""
+
+    saved = registry.load_spec(vm)
+    saved.media.rdp_user = "gero"
+    registry.save_spec(saved)
+    assert lifecycle.spec_user_hint(vm) == "gero"
